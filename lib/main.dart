@@ -1,40 +1,108 @@
-import 'dart:async';
 import 'dart:math';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/services.dart';
 import 'package:just_audio/just_audio.dart';
+import 'package:wakelock_plus/wakelock_plus.dart';
 
-void main() => runApp(const MatrixApp());
-
-class MatrixConfig {
-  static const double fontSize = 14.0;
-  static const int streamLength = 20;
-  static const Duration messageDelay = Duration(seconds: 3);
-  static const Duration typingInterval = Duration(milliseconds: 110);
-  static const String letters =
-      'アァイィウヴエカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲン0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-
-  static const List<String> messages = [
-    'Wake up, Neo...',
-    'The Matrix has you...',
-    'Follow the white rabbit.',
-    'Knock, knock, Neo.',
-  ];
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+  runApp(const MaterialApp(
+    debugShowCheckedModeBanner: false,
+    home: MatrixScreen(),
+  ));
 }
 
-class MatrixApp extends StatelessWidget {
-  const MatrixApp({super.key});
+const double cell = 16;
+const int tail = 20;
+const double typing = 0.11, startDelay = 3, hold = 3, gap = 1;
+const String letters =
+    'アァイィウヴエカキクケコサシスセソタチツテトナニヌネノハヒフヘホマミムメモヤユヨラリルレロワヲン0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+const List<String> messages = [
+  'Wake up, Neo...',
+  'The Matrix has you...',
+  'Follow the white rabbit.',
+  'Knock, knock, Neo.',
+];
 
-  @override
-  Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Wake up, Neo...',
-      home: const MatrixScreen(),
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData.dark(useMaterial3: false),
-    );
+final _random = Random();
+int _glyph() => letters.codeUnitAt(_random.nextInt(letters.length));
+
+class Drop {
+  Drop(int rows) {
+    reset(rows);
+  }
+  final List<int> chars = List.generate(tail, (_) => _glyph());
+  double head = 0, speed = 0;
+
+  void reset(int rows) {
+    head = -_random.nextInt(rows + 1).toDouble();
+    speed = 9 + _random.nextDouble() * 15; // строк в секунду
+  }
+}
+
+class Rain extends ChangeNotifier {
+  List<Drop> drops = [];
+  List<Drop> back = []; // дальний слой: тусклее и медленнее
+  double glow = 0.5;
+  bool dense = true;
+  int rows = 0;
+  String text = '';
+  bool cursor = true;
+  bool isTyping = false;
+
+  int _index = 0;
+  double _clock = 0;
+  double _phase = -startDelay;
+
+  void resize(Size size) {
+    rows = (size.height / cell).ceil();
+    final columns = (size.width / cell).ceil();
+    if (columns != drops.length) {
+      drops = List.generate(columns, (_) => Drop(rows));
+      back = List.generate(columns, (_) => Drop(rows));
+    }
+  }
+
+  void _move(Drop d, double dt) {
+    d.head += d.speed * dt;
+    if (_random.nextDouble() < 0.05) {
+      d.chars[_random.nextInt(tail)] = _glyph();
+    }
+    if (d.head - tail > rows) d.reset(rows);
+  }
+
+  void tick(double dt) {
+    _clock += dt;
+    _phase += dt;
+    for (final d in drops) {
+      _move(d, dt);
+    }
+    for (final d in back) {
+      _move(d, dt * 0.55);
+    }
+
+    var message = messages[_index];
+    if (_phase > message.length * typing + hold + gap) {
+      _index = (_index + 1) % messages.length;
+      message = messages[_index];
+      _phase = 0;
+    }
+    final typed = (_phase / typing).floor().clamp(0, message.length);
+    final visible = _phase < message.length * typing + hold;
+    text = visible ? message.substring(0, typed) : '';
+    isTyping = _phase >= 0 && typed < message.length;
+    cursor = (_clock * 2).floor().isEven;
+    notifyListeners();
+  }
+
+  /// Касание: дописать фразу или перейти к следующей.
+  void skip() {
+    final length = messages[_index].length * typing;
+    _phase = _phase < length ? length : length + hold + gap;
   }
 }
 
@@ -46,162 +114,158 @@ class MatrixScreen extends StatefulWidget {
 }
 
 class _MatrixScreenState extends State<MatrixScreen>
-    with TickerProviderStateMixin {
-  List<List<int>>? _streams;
-  List<double>? _positions;
-  List<double>? _speeds;
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+  final _rain = Rain();
+  final _player = AudioPlayer();
+  final Map<int, TextPainter> _glyphs = {};
+  late final Ticker _ticker;
+  final ui.Image _halo = _makeHalo();
 
-  String _currentMessage = '';
-  int _messageIndex = 0;
-  int _charIndex = 0;
-  bool _showCursor = true;
+  /// Ореол размывается один раз, а не в каждом кадре.
+  static ui.Image _makeHalo() {
+    final recorder = ui.PictureRecorder();
+    Canvas(recorder).drawCircle(
+        const Offset(24, 24),
+        9,
+        Paint()
+          ..color = const Color(0xFF39FF14)
+          ..maskFilter = const MaskFilter.blur(BlurStyle.normal, 7));
+    final picture = recorder.endRecording();
+    final image = picture.toImageSync(48, 48);
+    picture.dispose();
+    return image;
+  }
 
-  Ticker? _animationTicker;
-  Timer? _typingTimer;
-  Timer? _cursorTimer;
-  Duration _lastElapsed = Duration.zero;
-
-  final AudioPlayer _audioPlayer = AudioPlayer();
-  bool _isAudioInitialized = false;
-
-  final Map<String, TextPainter> _textPainterCache = {};
+  void _openSettings() {
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xF0061006),
+      barrierColor: Colors.transparent,
+      builder: (_) => StatefulBuilder(
+        builder: (_, update) => Theme(
+          data: ThemeData.dark(),
+          child: SafeArea(
+            child: Column(mainAxisSize: MainAxisSize.min, children: [
+              ListTile(
+                title: const Text('Свечение'),
+                subtitle: Slider(
+                  value: _rain.glow,
+                  activeColor: const Color(0xFF39FF14),
+                  onChanged: (v) => update(() => _rain.glow = v),
+                ),
+              ),
+              SwitchListTile(
+                title: const Text('Плотный дождь'),
+                value: _rain.dense,
+                activeColor: const Color(0xFF39FF14),
+                onChanged: (v) => update(() => _rain.dense = v),
+              ),
+            ]),
+          ),
+        ),
+      ),
+    );
+  }
+  Duration _last = Duration.zero;
+  bool _audioReady = false;
+  bool _active = true;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _initAudio();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      _initializeMatrixData();
-      _startAnimation();
-      _startCursorBlinking();
-      Future<void>.delayed(MatrixConfig.messageDelay, _typeNextMessage);
-    });
+    WakelockPlus.enable();
+    _ticker = createTicker(_onTick)..start();
   }
 
   Future<void> _initAudio() async {
     try {
-      await _audioPlayer.setAsset('assets/matrix.mp3');
-      await _audioPlayer.setLoopMode(LoopMode.one);
-      _isAudioInitialized = true;
+      await _player.setAsset('assets/matrix.mp3');
+      await _player.setLoopMode(LoopMode.one);
+      _audioReady = true;
     } catch (e) {
-      debugPrint("Не удалось запустить аудио: $e. Приложение продолжит работу без звука.");
+      debugPrint('Аудио недоступно: $e');
     }
   }
 
-  void _initializeMatrixData() {
-    final screenWidth = MediaQuery.of(context).size.width;
-    final columns = (screenWidth / MatrixConfig.fontSize).floor();
-    final random = Random();
-
-    setState(() {
-      _streams = List<List<int>>.generate(columns, (_) {
-        return List<int>.generate(MatrixConfig.streamLength, (_) {
-          return MatrixConfig.letters.codeUnitAt(random.nextInt(MatrixConfig.letters.length));
-        });
-      });
-      _positions = List<double>.generate(
-        columns,
-        (_) => -random.nextInt(MatrixConfig.streamLength * 3).toDouble(),
-      );
-      _speeds = List<double>.generate(
-        columns,
-        (_) => 0.15 + random.nextDouble() * 0.25,
-      );
-    });
+  void _onTick(Duration elapsed) {
+    // Ограничение, чтобы после сворачивания анимация не прыгала.
+    final dt = min((elapsed - _last).inMicroseconds / 1e6, 0.05);
+    _last = elapsed;
+    _rain.tick(dt);
+    _syncAudio();
   }
 
-  void _startAnimation() {
-    _animationTicker = createTicker(_onAnimationTick)..start();
-  }
-
-  void _startCursorBlinking() {
-    _cursorTimer = Timer.periodic(const Duration(milliseconds: 500), (timer) {
-      if (mounted) {
-        setState(() {
-          _showCursor = !_showCursor;
-        });
-      }
-    });
-  }
-
-  void _onAnimationTick(Duration elapsed) {
-    if (!mounted) return;
-    
-    final double dt = (elapsed.inMilliseconds - _lastElapsed.inMilliseconds) / 16.0; 
-    _lastElapsed = elapsed;
-
-    if (_streams == null || _positions == null || _speeds == null) return;
-
-    final screenHeight = MediaQuery.of(context).size.height;
-    final random = Random();
-
-    for (int i = 0; i < _positions!.length; i++) {
-      _positions![i] += _speeds![i] * dt;
-
-      if (random.nextDouble() < 0.05) {
-        final changeIdx = random.nextInt(MatrixConfig.streamLength);
-        _streams![i][changeIdx] = MatrixConfig.letters.codeUnitAt(
-          random.nextInt(MatrixConfig.letters.length),
-        );
-      }
-
-      final tailY = (_positions![i] - MatrixConfig.streamLength) * MatrixConfig.fontSize;
-      if (tailY > screenHeight) {
-        _positions![i] = -random.nextInt(MatrixConfig.streamLength).toDouble();
-        _speeds![i] = 0.15 + random.nextDouble() * 0.25;
-      }
+  void _syncAudio() {
+    if (!_audioReady) return;
+    final wanted = _active && _rain.isTyping;
+    if (wanted != _player.playing) {
+      wanted ? _player.play() : _player.pause();
     }
-
-    setState(() {});
   }
 
-  void _typeNextMessage() {
-    if (!mounted) return;
-    _currentMessage = '';
-    _charIndex = 0;
-    final fullText = MatrixConfig.messages[_messageIndex];
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _active = state == AppLifecycleState.resumed;
+    _syncAudio();
+  }
 
-    if (_isAudioInitialized) {
-      _audioPlayer.play();
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _ticker.dispose();
+    _player.dispose();
+    WakelockPlus.disable();
+    _halo.dispose();
+    _rain.dispose();
+    for (final p in _glyphs.values) {
+      p.dispose();
     }
-
-    _typingTimer = Timer.periodic(MatrixConfig.typingInterval, (timer) {
-      if (!mounted) {
-        timer.cancel();
-        return;
-      }
-      if (_charIndex < fullText.length) {
-        setState(() {
-          _currentMessage += fullText[_charIndex];
-          _charIndex++;
-        });
-      } else {
-        timer.cancel();
-        
-        if (_isAudioInitialized) {
-          _audioPlayer.pause();
-        }
-
-        Future<void>.delayed(const Duration(seconds: 3), () {
-          if (!mounted) return;
-          setState(() => _currentMessage = '');
-          _messageIndex = (_messageIndex + 1) % MatrixConfig.messages.length;
-          Future<void>.delayed(const Duration(seconds: 1), _typeNextMessage);
-        });
-      }
-    });
+    super.dispose();
   }
 
-  TextPainter _getCachedPainter(int charCode, Color color) {
-    final char = String.fromCharCode(charCode);
-    final key = '$char#${color.value}';
-    return _textPainterCache.putIfAbsent(key, () {
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      backgroundColor: Colors.black,
+      body: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: _rain.skip,
+        onLongPress: _openSettings,
+        child: LayoutBuilder(builder: (context, box) {
+          _rain.resize(box.biggest);
+          return CustomPaint(
+            size: box.biggest,
+            painter: MatrixPainter(_rain, _glyphs, _halo),
+          );
+        }),
+      ),
+    );
+  }
+}
+
+class MatrixPainter extends CustomPainter {
+  MatrixPainter(this.rain, this.glyphs, this.halo) : super(repaint: rain);
+
+  final Rain rain;
+  final ui.Image halo;
+  final Map<int, TextPainter> glyphs;
+
+  TextPainter _glyphPainter(int code, int depth, [int layer = 0]) {
+    return glyphs.putIfAbsent((code * tail + depth) * 2 + layer, () {
+      final fade = (tail - depth) / tail;
+      final color = layer == 1
+          ? const Color(0xFF1E8C32).withAlpha((170 * fade).round())
+          : depth == 0
+              ? const Color(0xFFE8FFE8)
+              : const Color(0xFF35D04A).withAlpha((255 * fade).round());
       return TextPainter(
         text: TextSpan(
-          text: char,
+          text: String.fromCharCode(code),
           style: TextStyle(
             color: color,
-            fontSize: MatrixConfig.fontSize,
+            fontSize: cell - 2,
             fontFamily: 'monospace',
             fontWeight: FontWeight.bold,
           ),
@@ -212,112 +276,52 @@ class _MatrixScreenState extends State<MatrixScreen>
   }
 
   @override
-  Widget build(BuildContext context) {
-    if (_streams == null || _positions == null) {
-      return const Scaffold(body: ColoredBox(color: Colors.black));
-    }
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: CustomPaint(
-        painter: MatrixPainter(
-          streams: _streams!,
-          positions: _positions!,
-          fontSize: MatrixConfig.fontSize,
-          message: _currentMessage,
-          showCursor: _showCursor,
-          getCachedPainter: _getCachedPainter,
-        ),
-        child: const SizedBox.expand(),
-      ),
-    );
-  }
-
-  @override
-  void dispose() {
-    _animationTicker?.dispose();
-    _typingTimer?.cancel();
-    _cursorTimer?.cancel();
-    _audioPlayer.dispose();
-    for (final tp in _textPainterCache.values) {
-      tp.dispose();
-    }
-    super.dispose();
-  }
-}
-
-class MatrixPainter extends CustomPainter {
-  final List<List<int>> streams;
-  final List<double> positions;
-  final double fontSize;
-  final String message;
-  final bool showCursor;
-  final TextPainter Function(int, Color) getCachedPainter;
-
-  const MatrixPainter({
-    required this.streams,
-    required this.positions,
-    required this.fontSize,
-    required this.message,
-    required this.showCursor,
-    required this.getCachedPainter,
-  });
-
-  @override
-  void paint(ui.Canvas canvas, ui.Size size) {
-    for (int i = 0; i < streams.length; i++) {
-      final double headPosition = positions[i];
-      final List<int> stream = streams[i];
-
-      for (int j = 0; j < stream.length; j++) {
-        final double y = (headPosition - j) * fontSize;
-        if (y < -fontSize || y > size.height + fontSize) continue;
-
-        Color color;
-        if (j == 0) {
-          color = const Color(0xFFE0F7FA); 
-        } else {
-          final double opacity = (1.0 - (j / stream.length)).clamp(0.0, 1.0);
-          color = Colors.green.withOpacity(opacity);
+  void paint(Canvas canvas, Size size) {
+    final haloPaint = Paint()
+      ..color = Colors.white.withAlpha((255 * rain.glow).round());
+    final taken = List<bool>.filled(rain.rows + 2, false);
+    for (var i = 0; i < rain.drops.length; i++) {
+      taken.fillRange(0, taken.length, false);
+      final x = i * cell;
+      for (var layer = 0; layer < (rain.dense ? 2 : 1); layer++) {
+        final d = layer == 0 ? rain.drops[i] : rain.back[i];
+        final head = d.head.floor();
+        for (var j = 0; j < tail; j++) {
+          final row = head - j;
+          // ближний слой перекрывает дальний, буквы не накладываются
+          if (row < 0 || row > rain.rows || taken[row]) continue;
+          taken[row] = true;
+          final y = row * cell;
+          if (j == 0 && layer == 0) {
+            canvas.drawImage(halo, Offset(x - 17, y - 16), haloPaint);
+          }
+          _glyphPainter(d.chars[j], j, layer).paint(canvas, Offset(x, y));
         }
-
-        final painter = getCachedPainter(stream[j], color);
-        painter.paint(canvas, Offset(i * fontSize, y));
       }
     }
 
-    if (message.isNotEmpty) {
-      final displayText = showCursor ? '$message█' : message;
-      final messagePainter = TextPainter(
-        text: TextSpan(
-          text: displayText,
-          style: const TextStyle(
-            color: Color(0xFF39FF14), 
-            fontSize: 24,
-            fontFamily: 'monospace',
-            shadows: [
-              Shadow(
-                blurRadius: 10.0,
-                color: Color(0xFF39FF14),
-                offset: Offset(0, 0),
-              ),
-            ],
-          ),
+    if (rain.text.isEmpty) return;
+    const green = Color(0xFF39FF14);
+    final message = TextPainter(
+      text: TextSpan(
+        text: rain.cursor ? '${rain.text}█' : '${rain.text} ',
+        style: const TextStyle(
+          color: green,
+          fontSize: 22,
+          fontFamily: 'monospace',
+          shadows: [Shadow(blurRadius: 10, color: green)],
         ),
-        textAlign: TextAlign.left,
-        textDirection: TextDirection.ltr,
-      )..layout(maxWidth: size.width - 40);
-
-      messagePainter.paint(
-        canvas,
-        Offset(
-          (size.width - messagePainter.width) / 2,
-          size.height / 2.2,
-        ),
-      );
-      messagePainter.dispose();
-    }
+      ),
+      textDirection: TextDirection.ltr,
+    )..layout(maxWidth: size.width - 40);
+    final origin = Offset((size.width - message.width) / 2, size.height / 2.2);
+    // Тёмная подложка, чтобы фраза читалась поверх дождя.
+    canvas.drawRect((origin & message.size).inflate(10),
+        Paint()..color = const Color(0xCC000000));
+    message.paint(canvas, origin);
+    message.dispose();
   }
 
   @override
-  bool shouldRepaint(covariant MatrixPainter oldDelegate) => true;
+  bool shouldRepaint(MatrixPainter oldDelegate) => false;
 }
