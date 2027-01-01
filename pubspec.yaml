@@ -11,6 +11,7 @@ dependencies:
   flutter:
     sdk: flutter
   just_audio: ^0.9.36 # Наш легкий аудио-плеер
+  wakelock_plus: ^1.2.8
 
 dev_dependencies:
   flutter_lints: ^3.0.1
