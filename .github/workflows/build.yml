@@ -7,6 +7,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -42,3 +45,12 @@ jobs:
         with:
           name: wake-up-neo-apk
           path: build/app/outputs/flutter-apk/app-release.apk
+
+      - name: Publish release
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp build/app/outputs/flutter-apk/app-release.apk wake-up-neo.apk
+          gh release create "build-${{ github.run_number }}" wake-up-neo.apk \
+            --target "$GITHUB_SHA" --title "Сборка ${{ github.run_number }}" --notes "" --latest
