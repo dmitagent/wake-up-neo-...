@@ -199,7 +199,7 @@ class _MatrixScreenState extends State<MatrixScreen>
 
   void _syncAudio() {
     if (!_audioReady) return;
-    final wanted = _active && _rain.isTyping;
+    final wanted = _active; // музыка по кругу, пока приложение открыто
     if (wanted != _player.playing) {
       wanted ? _player.play() : _player.pause();
     }
